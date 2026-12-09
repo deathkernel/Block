@@ -6,12 +6,12 @@ A local-first Chrome productivity extension for Windows 11. It provides per-webs
 
 - Manifest V3 Chrome extension; no backend or account required.
 - User-managed website list with daily limits.
-- Counts time only while a matching tab is active and the Chrome window is focused.
-- Stores settings and usage locally with `chrome.storage.local`.
+- Counts time only while a matching tab is active and its Chrome window is focused.
+- Stores settings, usage, and the active timing checkpoint locally with `chrome.storage.local`.
 - Replaces a limited website with an extension-owned blocked page once its daily budget is exhausted.
 - Separate PowerShell policy helper to inspect/apply/restore Chrome's `IncognitoModeAvailability` policy.
 
-## Important Incognito policy behavior
+## Incognito policy behavior
 
 The extension itself cannot reliably disable Incognito Mode. The Windows helper uses the official Chrome policy:
 
@@ -19,9 +19,11 @@ The extension itself cannot reliably disable Incognito Mode. The Windows helper 
 - `0`: Incognito available
 - `2`: Incognito forced
 
-The helper defaults to **current Windows user (HKCU)**. It checks for an existing value and refuses to overwrite it unless explicitly instructed. It writes a backup file before applying a policy. Run PowerShell as Administrator only when choosing machine-wide mode.
+The helper defaults to **current Windows user (HKCU)** for status/apply/restore commands. It creates separate backups for CurrentUser and Machine scopes. Before applying, it checks both registry scopes and refuses to proceed if the other scope already defines this policy. Existing target-scope values are not overwritten unless `-Force` is explicitly supplied.
 
-Policy changes may require a full Chrome restart. Already-open Incognito windows are not guaranteed to close automatically. Verify the effective setting at `chrome://policy`.
+Restore checks that the current value is still the value FOCUS LOCK applied. If another user/admin changed it, restore stops unless `-Force` is explicitly supplied. Machine scope requires an elevated PowerShell session.
+
+Policy changes may require a full Chrome restart. Already-open Incognito windows are not guaranteed to close automatically. Verify the effective setting at `chrome://policy`; do not treat a registry write alone as proof that Chrome applied the policy.
 
 ## Install the extension
 
@@ -37,38 +39,41 @@ Open the extension popup, add a hostname such as `www.youtube.com`, and set a da
 
 ## Incognito policy helper
 
-Inspect current-user policy:
+Inspect current-user and machine policy values:
 
 ```powershell
-.\windows\incognito-policy.ps1 -Action Status
+.\windows\incognito-policy.ps1 -Action Status -Scope CurrentUser
+.\windows\incognito-policy.ps1 -Action Status -Scope Machine
 ```
 
-Apply for the current Windows user:
+Applying a policy is a separate, deliberate step. Do not run Apply until the intended scope has been selected and existing policy ownership is understood.
+
+Current-user apply (no administrator session normally required):
 
 ```powershell
 .\windows\incognito-policy.ps1 -Action Apply -Scope CurrentUser
 ```
 
-Apply machine-wide (PowerShell must be elevated):
+Machine-wide apply (PowerShell must be elevated):
 
 ```powershell
 .\windows\incognito-policy.ps1 -Action Apply -Scope Machine
 ```
 
-Restore the value captured by the helper:
+Restore the saved CurrentUser value:
 
 ```powershell
 .\windows\incognito-policy.ps1 -Action Restore -Scope CurrentUser
 ```
 
-The helper's backup is stored under the user's local application data folder. If policy was already configured by an organization or administrator, do not override it without authorization.
+## Tracking behavior and limits
 
-## Tracking notes
-
-- Time is counted only when the matching tab is active and its browser window is focused.
-- Switching to another tab/window pauses the previous site's counter.
-- Daily usage uses the browser machine's local calendar date.
-- Usage persists across browser restarts.
+- The active session (tab, window, hostname, focus state, and checkpoint timestamp) is persisted locally.
+- Tab switches, navigation, and window focus changes first account elapsed time to the previous active session, then begin the next session.
+- A checkpoint alarm runs at Chrome's 30-second minimum interval. A delayed checkpoint is capped at 90 seconds to avoid crediting an unbounded browser sleep/offline gap; very long sleep or scheduling delays can therefore undercount.
+- A checkpoint spanning local midnight counts only the portion after midnight toward the new day.
+- Browser startup begins a fresh active checkpoint and preserves previously saved daily usage; time while Chrome was closed is not counted.
+- Usage is stored per hostname and resets according to the browser machine's local calendar date.
 - This is a self-discipline aid, not tamper-proof parental-control software. A user with control of the browser profile or Windows account can remove/disable it.
 
 ## Project structure
@@ -79,9 +84,9 @@ src/
   background.js
   popup.html
   popup.css
-  popup.js
   blocked.html
   blocked.css
+  blocked.js
 windows/
   incognito-policy.ps1
 icons/
@@ -92,5 +97,5 @@ icons/
 
 ## Permissions
 
-- `tabs`, `storage`, and `alarms` are used for tracking, persistence, and scheduled day-boundary refresh.
+- `tabs`, `storage`, and `alarms` are used for active-tab tracking, persistence, and scheduled checkpoints.
 - No browsing history is uploaded. No remote server is contacted.

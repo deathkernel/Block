@@ -158,7 +158,7 @@ switch ($Action) {
             try {
                 $key = $baseKey.CreateSubKey($PolicySubPath, $true)
                 try {
-                    $kind = [Microsoft.Win32.RegistryValueKind]::$($backup.PreviousKind)
+                    $kind = [Enum]::Parse([Microsoft.Win32.RegistryValueKind], [string]$backup.PreviousKind)
                     $key.SetValue($PolicyName, $backup.PreviousValue, $kind)
                 } finally {
                     $key.Dispose()

@@ -1,20 +1,15 @@
 const SETTINGS_KEY = "focusLockSettings";
 const USAGE_KEY = "focusLockUsage";
-const TICK_ALARM = "focusLockTick";
+const SESSION_KEY = "focusLockActiveSession";
+const CHECKPOINT_ALARM = "focusLockCheckpoint";
 const DAY_ALARM = "focusLockDayCheck";
 
+// Chrome enforces a 30-second minimum alarm period for installed extensions.
+// Allow some scheduling jitter, but never credit an unbounded sleep/offline gap.
+const CHECKPOINT_MINUTES = 0.5;
+const MAX_CHECKPOINT_GAP_MS = 90_000;
+
 const DEFAULT_SETTINGS = { sites: [] };
-
-let activeTabId = null;
-let activeWindowId = chrome.windows.WINDOW_ID_NONE;
-let windowIsFocused = false;
-let lastTickAt = Date.now();
-let tickInProgress = false;
-
-async function getSettings() {
-  const stored = await chrome.storage.local.get(SETTINGS_KEY);
-  return stored[SETTINGS_KEY] || structuredClone(DEFAULT_SETTINGS);
-}
 
 function localDayKey(date = new Date()) {
   const year = date.getFullYear();
@@ -23,15 +18,30 @@ function localDayKey(date = new Date()) {
   return `${year}-${month}-${day}`;
 }
 
+function localDayStartMs(date = new Date()) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+async function getSettings() {
+  const stored = await chrome.storage.local.get(SETTINGS_KEY);
+  return stored[SETTINGS_KEY] || structuredClone(DEFAULT_SETTINGS);
+}
+
 async function getUsage() {
   const stored = await chrome.storage.local.get(USAGE_KEY);
-  const current = stored[USAGE_KEY] || { day: localDayKey(), secondsByHost: {} };
-  if (current.day !== localDayKey()) {
-    const reset = { day: localDayKey(), secondsByHost: {} };
+  const today = localDayKey();
+  const current = stored[USAGE_KEY] || { day: today, secondsByHost: {} };
+  if (current.day !== today) {
+    const reset = { day: today, secondsByHost: {} };
     await chrome.storage.local.set({ [USAGE_KEY]: reset });
     return reset;
   }
   return current;
+}
+
+async function getSession() {
+  const stored = await chrome.storage.local.get(SESSION_KEY);
+  return stored[SESSION_KEY] || null;
 }
 
 function hostnameFromUrl(url) {
@@ -49,75 +59,90 @@ function findSiteRule(settings, hostname) {
   return settings.sites.find((site) => site.enabled && site.hostname === hostname) || null;
 }
 
-async function getActiveTab() {
-  if (!windowIsFocused || activeWindowId === chrome.windows.WINDOW_ID_NONE) return null;
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, windowId: activeWindowId });
-    if (tab) activeTabId = tab.id;
-    return tab || null;
-  } catch {
-    return null;
-  }
+async function saveSession(session) {
+  await chrome.storage.local.set({ [SESSION_KEY]: session });
 }
 
-async function checkAndBlock(tabId) {
-  if (typeof tabId !== "number") return;
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || tab.id !== activeTabId || !windowIsFocused) return;
+async function maybeBlock(session, usage) {
+  if (!session?.focused || typeof session.tabId !== "number" || !session.hostname) return;
 
-  const hostname = hostnameFromUrl(tab.url || "");
   const settings = await getSettings();
-  const rule = findSiteRule(settings, hostname);
+  const rule = findSiteRule(settings, session.hostname);
   if (!rule) return;
 
-  const usage = await getUsage();
-  const seconds = usage.secondsByHost[hostname] || 0;
-  if (seconds >= rule.limitMinutes * 60) {
-    const blockedUrl = chrome.runtime.getURL(
-      `src/blocked.html?host=${encodeURIComponent(hostname)}&limit=${rule.limitMinutes}`
-    );
-    if (tab.url !== blockedUrl) {
-      await chrome.tabs.update(tab.id, { url: blockedUrl });
-    }
-  }
+  const seconds = usage.secondsByHost[session.hostname] || 0;
+  if (seconds < rule.limitMinutes * 60) return;
+
+  const tab = await chrome.tabs.get(session.tabId).catch(() => null);
+  if (!tab || tab.url?.startsWith(chrome.runtime.getURL("src/blocked.html"))) return;
+
+  const blockedUrl = chrome.runtime.getURL(
+    `src/blocked.html?host=${encodeURIComponent(session.hostname)}&limit=${rule.limitMinutes}`
+  );
+  await chrome.tabs.update(session.tabId, { url: blockedUrl }).catch(() => {});
+  // The blocked page is not a tracked website session.
+  await saveSession({ ...session, hostname: null, lastCheckpointAt: Date.now() });
 }
 
-async function tick() {
-  if (tickInProgress) return;
-  tickInProgress = true;
-  try {
-    const now = Date.now();
-    const elapsedSeconds = Math.max(0, Math.min(5, Math.floor((now - lastTickAt) / 1000)));
-    lastTickAt = now;
+async function accountCurrentSession(now = Date.now()) {
+  const session = await getSession();
+  if (!session) return null;
 
-    if (elapsedSeconds > 0 && windowIsFocused) {
-      const tab = await getActiveTab();
-      const hostname = hostnameFromUrl(tab?.url || "");
-      const settings = await getSettings();
-      const rule = findSiteRule(settings, hostname);
-      if (rule) {
-        const usage = await getUsage();
-        const current = usage.secondsByHost[hostname] || 0;
-        usage.secondsByHost[hostname] = current + elapsedSeconds;
+  const checkpointAt = Number(session.lastCheckpointAt) || now;
+  const rawElapsed = Math.max(0, now - checkpointAt);
+  const elapsedMs = Math.min(rawElapsed, MAX_CHECKPOINT_GAP_MS);
+  const settings = await getSettings();
+
+  let usage = await getUsage();
+  if (session.focused && session.hostname && elapsedMs >= 1000) {
+    const rule = findSiteRule(settings, session.hostname);
+    if (rule) {
+      // If a checkpoint spans midnight, only count the portion belonging to today.
+      const countFrom = Math.max(checkpointAt, localDayStartMs(new Date(now)));
+      const countMs = Math.max(0, Math.min(now, checkpointAt + elapsedMs) - countFrom);
+      const seconds = Math.floor(countMs / 1000);
+      if (seconds > 0) {
+        const current = usage.secondsByHost[session.hostname] || 0;
+        usage.secondsByHost[session.hostname] = current + seconds;
         await chrome.storage.local.set({ [USAGE_KEY]: usage });
-        if (usage.secondsByHost[hostname] >= rule.limitMinutes * 60) {
-          await checkAndBlock(tab.id);
-        }
       }
     }
-  } finally {
-    tickInProgress = false;
   }
+
+  const updated = { ...session, lastCheckpointAt: now };
+  await saveSession(updated);
+  await maybeBlock(updated, usage);
+  return updated;
 }
 
-async function refreshActiveState() {
-  const focused = await chrome.windows.getLastFocused({ populate: false }).catch(() => null);
-  windowIsFocused = Boolean(focused && focused.focused);
-  activeWindowId = windowIsFocused ? focused.id : chrome.windows.WINDOW_ID_NONE;
-  const tab = await getActiveTab();
-  activeTabId = tab?.id ?? null;
-  lastTickAt = Date.now();
-  if (activeTabId !== null) await checkAndBlock(activeTabId);
+async function setSessionFromTab(tab, focused) {
+  const now = Date.now();
+  const session = {
+    tabId: focused && typeof tab?.id === "number" ? tab.id : null,
+    windowId: focused && typeof tab?.windowId === "number" ? tab.windowId : chrome.windows.WINDOW_ID_NONE,
+    hostname: focused ? hostnameFromUrl(tab?.url || "") : null,
+    focused: Boolean(focused && typeof tab?.id === "number"),
+    lastCheckpointAt: now
+  };
+  await saveSession(session);
+  if (session.focused) await maybeBlock(session, await getUsage());
+}
+
+async function refreshFocusedSession(accountFirst = true) {
+  if (accountFirst) await accountCurrentSession();
+  const focusedWindow = await chrome.windows.getLastFocused({ populate: false }).catch(() => null);
+  if (!focusedWindow?.focused || typeof focusedWindow.id !== "number") {
+    await setSessionFromTab(null, false);
+    return;
+  }
+
+  const [tab] = await chrome.tabs.query({ active: true, windowId: focusedWindow.id });
+  await setSessionFromTab(tab || null, Boolean(tab));
+}
+
+async function ensureAlarms() {
+  await chrome.alarms.create(CHECKPOINT_ALARM, { periodInMinutes: CHECKPOINT_MINUTES });
+  await chrome.alarms.create(DAY_ALARM, { periodInMinutes: 1 });
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
@@ -128,55 +153,58 @@ chrome.runtime.onInstalled.addListener(async () => {
   if (!existing[USAGE_KEY]) {
     await chrome.storage.local.set({ [USAGE_KEY]: { day: localDayKey(), secondsByHost: {} } });
   }
-  await chrome.alarms.create(TICK_ALARM, { periodInMinutes: 0.1 });
-  await chrome.alarms.create(DAY_ALARM, { periodInMinutes: 1 });
-  await refreshActiveState();
+  await ensureAlarms();
+  // Installation/update starts a fresh checkpoint; previously saved usage is preserved.
+  await refreshFocusedSession(false);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  await chrome.alarms.create(TICK_ALARM, { periodInMinutes: 0.1 });
-  await chrome.alarms.create(DAY_ALARM, { periodInMinutes: 1 });
-  await refreshActiveState();
+  await ensureAlarms();
+  // Do not credit time while Chrome was closed.
+  await refreshFocusedSession(false);
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === TICK_ALARM) await tick();
-  if (alarm.name === DAY_ALARM) {
+  if (alarm.name === CHECKPOINT_ALARM) {
+    await accountCurrentSession();
+  } else if (alarm.name === DAY_ALARM) {
+    await accountCurrentSession();
     await getUsage();
-    await refreshActiveState();
   }
 });
 
 chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
-  await tick();
-  activeTabId = tabId;
-  activeWindowId = windowId;
-  lastTickAt = Date.now();
+  await accountCurrentSession();
   const win = await chrome.windows.get(windowId).catch(() => null);
-  windowIsFocused = Boolean(win?.focused);
-  await checkAndBlock(tabId);
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  await setSessionFromTab(tab, Boolean(win?.focused && tab));
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (tab.active && (changeInfo.status === "complete" || changeInfo.url)) {
-    activeTabId = tabId;
-    if (typeof tab.windowId === "number") activeWindowId = tab.windowId;
-    await checkAndBlock(tabId);
-  }
+  if (typeof changeInfo.url !== "string" && changeInfo.status !== "complete") return;
+  const current = await getSession();
+  if (current?.tabId !== tabId) return;
+
+  await accountCurrentSession();
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  await setSessionFromTab(tab, Boolean(win?.focused && tab.active));
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const current = await getSession();
+  if (current?.tabId !== tabId) return;
+  await accountCurrentSession();
+  await setSessionFromTab(null, false);
 });
 
 chrome.windows.onFocusChanged.addListener(async (windowId) => {
-  await tick();
-  windowIsFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
-  activeWindowId = windowIsFocused ? windowId : chrome.windows.WINDOW_ID_NONE;
-  lastTickAt = Date.now();
-  if (windowIsFocused) {
-    const tab = await getActiveTab();
-    activeTabId = tab?.id ?? null;
-    if (activeTabId !== null) await checkAndBlock(activeTabId);
-  } else {
-    activeTabId = null;
+  await accountCurrentSession();
+  if (windowId === chrome.windows.WINDOW_ID_NONE) {
+    await setSessionFromTab(null, false);
+    return;
   }
+  const [tab] = await chrome.tabs.query({ active: true, windowId });
+  await setSessionFromTab(tab || null, Boolean(tab));
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -186,7 +214,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({ settings, usage });
       return;
     }
+
     if (message?.type === "SAVE_SETTINGS") {
+      // Charge the elapsed interval against the old rules before changing settings.
+      await accountCurrentSession();
       const sites = Array.isArray(message.sites) ? message.sites : [];
       const normalized = sites.map((site) => ({
         hostname: String(site.hostname || "").trim().toLowerCase(),
@@ -199,19 +230,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         !site.hostname.endsWith(".") &&
         !site.hostname.includes("..")
       );
+
       await chrome.storage.local.set({ [SETTINGS_KEY]: { sites: normalized } });
-      await refreshActiveState();
+      await refreshFocusedSession(false);
       sendResponse({ ok: true });
       return;
     }
+
     sendResponse({ error: "Unknown message" });
   })().catch((error) => sendResponse({ error: error.message }));
   return true;
 });
-
-chrome.runtime.onSuspend.addListener(() => {
-  // Best-effort final tick; persisted usage is updated on every tick.
-  void tick();
-});
-
-void refreshActiveState();

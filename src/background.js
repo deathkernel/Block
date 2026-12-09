@@ -90,7 +90,8 @@ async function accountSession(now = Date.now(), maxGapMs = Number.POSITIVE_INFIN
     : Number(session.startedAt || now);
   const rawElapsed = Math.max(0, now - effectiveStart);
   const elapsedMs = Math.min(rawElapsed, maxGapMs);
-  const totalMs = elapsedMs + Math.max(0, Number(session.remainderMs) || 0);
+  const carryMs = dayChanged ? 0 : Math.max(0, Number(session.remainderMs) || 0);
+  const totalMs = elapsedMs + carryMs;
   const wholeSeconds = Math.floor(totalMs / 1000);
   const remainderMs = totalMs - wholeSeconds * 1000;
 
@@ -154,9 +155,13 @@ async function transitionToTab(tab, windowId, focused) {
   }
 }
 
-async function refreshFocusedSession() {
+async function startFreshFocusedSession() {
   const { tab, focused, windowId } = await getFocusedTab();
-  await transitionToTab(tab, windowId, focused);
+  const session = await makeSession(tab, windowId, focused);
+  await writeSession(session);
+  if (session.focused && session.tabId !== null) {
+    await checkAndBlock(session.tabId);
+  }
 }
 
 async function heartbeat() {
@@ -169,7 +174,7 @@ async function heartbeat() {
 
 async function ensureSessionExists() {
   const session = await readSession();
-  if (!session) await refreshFocusedSession();
+  if (!session) await startFreshFocusedSession();
 }
 
 async function ensureAlarms() {
@@ -186,13 +191,13 @@ chrome.runtime.onInstalled.addListener(() => serialize(async () => {
     await chrome.storage.local.set({ [USAGE_KEY]: { day: localDayKey(), secondsByHost: {} } });
   }
   await ensureAlarms();
-  await refreshFocusedSession();
+  await startFreshFocusedSession();
 }));
 
 chrome.runtime.onStartup.addListener(() => serialize(async () => {
   await ensureAlarms();
   // Do not count time while Chrome was closed or starting up.
-  await refreshFocusedSession();
+  await startFreshFocusedSession();
 }));
 
 chrome.alarms.onAlarm.addListener((alarm) => serialize(async () => {

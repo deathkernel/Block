@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FOCUS LOCK</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="app">
+    <header class="header">
+      <div class="brand-mark">F</div>
+      <div>
+        <h1>FOCUS LOCK</h1>
+        <p>Own your attention.</p>
+      </div>
+      <span class="status-dot" title="Local protection"></span>
+    </header>
+
+    <section class="section">
+      <div class="section-heading">
+        <h2>Website limits</h2>
+        <span id="site-count" class="muted">0 sites</span>
+      </div>
+      <form id="add-form" class="add-form">
+        <label class="sr-only" for="hostname">Website hostname</label>
+        <input id="hostname" type="text" placeholder="e.g. www.youtube.com" required>
+        <label class="sr-only" for="limit">Daily minutes</label>
+        <input id="limit" type="number" min="1" max="1440" value="30" required>
+        <button type="submit" class="add-button" aria-label="Add website">+</button>
+      </form>
+      <p class="hint">Enter a hostname, without https:// or a page path.</p>
+      <div id="sites" class="sites"></div>
+      <p id="empty" class="empty">No limits yet. Add a website to get started.</p>
+    </section>
+
+    <footer class="footer">
+      <span>Data stays on this device.</span>
+      <span>v0.1.0</span>
+    </footer>
+    <p id="message" class="message" role="status"></p>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

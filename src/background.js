@@ -11,6 +11,16 @@ const MAX_CHECKPOINT_GAP_MS = 90_000;
 
 const DEFAULT_SETTINGS = { sites: [] };
 
+// Serialize accounting and session transitions so alarms and tab events cannot
+// charge the same interval twice or overwrite one another's active session.
+let operationQueue = Promise.resolve();
+
+function enqueue(task) {
+  const next = operationQueue.then(task, task);
+  operationQueue = next.catch(() => {});
+  return next;
+}
+
 function localDayKey(date = new Date()) {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -145,7 +155,7 @@ async function ensureAlarms() {
   await chrome.alarms.create(DAY_ALARM, { periodInMinutes: 1 });
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
+chrome.runtime.onInstalled.addListener(() => enqueue(async () => {
   const existing = await chrome.storage.local.get([SETTINGS_KEY, USAGE_KEY]);
   if (!existing[SETTINGS_KEY]) {
     await chrome.storage.local.set({ [SETTINGS_KEY]: structuredClone(DEFAULT_SETTINGS) });
@@ -156,31 +166,31 @@ chrome.runtime.onInstalled.addListener(async () => {
   await ensureAlarms();
   // Installation/update starts a fresh checkpoint; previously saved usage is preserved.
   await refreshFocusedSession(false);
-});
+}));
 
-chrome.runtime.onStartup.addListener(async () => {
+chrome.runtime.onStartup.addListener(() => enqueue(async () => {
   await ensureAlarms();
   // Do not credit time while Chrome was closed.
   await refreshFocusedSession(false);
-});
+}));
 
-chrome.alarms.onAlarm.addListener(async (alarm) => {
+chrome.alarms.onAlarm.addListener((alarm) => enqueue(async () => {
   if (alarm.name === CHECKPOINT_ALARM) {
     await accountCurrentSession();
   } else if (alarm.name === DAY_ALARM) {
     await accountCurrentSession();
     await getUsage();
   }
-});
+}));
 
-chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => enqueue(async () => {
   await accountCurrentSession();
   const win = await chrome.windows.get(windowId).catch(() => null);
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   await setSessionFromTab(tab, Boolean(win?.focused && tab));
-});
+}));
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => enqueue(async () => {
   if (typeof changeInfo.url !== "string" && changeInfo.status !== "complete") return;
   const current = await getSession();
   if (current?.tabId !== tabId) return;
@@ -188,16 +198,16 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await accountCurrentSession();
   const win = await chrome.windows.get(tab.windowId).catch(() => null);
   await setSessionFromTab(tab, Boolean(win?.focused && tab.active));
-});
+}));
 
-chrome.tabs.onRemoved.addListener(async (tabId) => {
+chrome.tabs.onRemoved.addListener((tabId) => enqueue(async () => {
   const current = await getSession();
   if (current?.tabId !== tabId) return;
   await accountCurrentSession();
   await setSessionFromTab(null, false);
-});
+}));
 
-chrome.windows.onFocusChanged.addListener(async (windowId) => {
+chrome.windows.onFocusChanged.addListener((windowId) => enqueue(async () => {
   await accountCurrentSession();
   if (windowId === chrome.windows.WINDOW_ID_NONE) {
     await setSessionFromTab(null, false);
@@ -205,7 +215,7 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
   }
   const [tab] = await chrome.tabs.query({ active: true, windowId });
   await setSessionFromTab(tab || null, Boolean(tab));
-});
+}));
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
@@ -217,6 +227,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
     if (message?.type === "SAVE_SETTINGS") {
       // Charge the elapsed interval against the old rules before changing settings.
+      await enqueue(async () => {
       await accountCurrentSession();
       const sites = Array.isArray(message.sites) ? message.sites : [];
       const normalized = sites.map((site) => ({
@@ -233,6 +244,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
       await chrome.storage.local.set({ [SETTINGS_KEY]: { sites: normalized } });
       await refreshFocusedSession(false);
+      });
       sendResponse({ ok: true });
       return;
     }

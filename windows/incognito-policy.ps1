@@ -13,17 +13,21 @@ $ErrorActionPreference = "Stop"
 $PolicyName = "IncognitoModeAvailability"
 $PolicySubPath = "Software\Policies\Google\Chrome"
 $BackupDirectory = Join-Path $env:LOCALAPPDATA "FOCUS-LOCK"
-$BackupPath = Join-Path $BackupDirectory "incognito-policy-backup.json"
+$BackupPath = Join-Path $BackupDirectory "incognito-policy-$Scope-backup.json"
 
 if ($Scope -eq "CurrentUser") {
     $RegistryHive = [Microsoft.Win32.RegistryHive]::CurrentUser
+    $OtherHive = [Microsoft.Win32.RegistryHive]::LocalMachine
+    $OtherScope = "Machine"
 } else {
     $RegistryHive = [Microsoft.Win32.RegistryHive]::LocalMachine
+    $OtherHive = [Microsoft.Win32.RegistryHive]::CurrentUser
+    $OtherScope = "CurrentUser"
 }
 
-function Get-PolicyState {
+function Get-PolicyStateForHive([Microsoft.Win32.RegistryHive]$Hive) {
     $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
-        $RegistryHive,
+        $Hive,
         [Microsoft.Win32.RegistryView]::Default
     )
     try {
@@ -69,6 +73,7 @@ function Save-Backup($State) {
         PreviouslyExisted = [bool]$State.Exists
         PreviousValue = $State.Value
         PreviousKind = $State.Kind
+        AppliedValue = 1
         CapturedAt = (Get-Date).ToString("o")
     }
     $record | ConvertTo-Json | Set-Content -Path $BackupPath -Encoding UTF8
@@ -77,20 +82,29 @@ function Save-Backup($State) {
 
 switch ($Action) {
     "Status" {
-        $state = Get-PolicyState
-        if ($state.Exists) {
-            Write-Host "Policy found: $PolicyName = $($state.Value) ($($state.Kind)) at $Scope scope."
+        $target = Get-PolicyStateForHive $RegistryHive
+        $other = Get-PolicyStateForHive $OtherHive
+        if ($target.Exists) {
+            Write-Host "$Scope policy: $PolicyName = $($target.Value) ($($target.Kind))."
         } else {
             Write-Host "No explicit $PolicyName value found at $Scope scope."
         }
-        Write-Host "Effective Chrome policy can also be checked at chrome://policy."
+        if ($other.Exists) {
+            Write-Warning "$OtherScope scope also defines $PolicyName = $($other.Value) ($($other.Kind)). Inspect chrome://policy before changing either scope."
+        }
+        Write-Host "This is registry scope status, not proof of the effective Chrome policy. Verify chrome://policy."
     }
 
     "Apply" {
         Assert-ElevatedForMachineScope
-        $state = Get-PolicyState
+        $state = Get-PolicyStateForHive $RegistryHive
+        $other = Get-PolicyStateForHive $OtherHive
+
+        if ($other.Exists) {
+            throw "An explicit $PolicyName policy exists at $OtherScope scope. No changes made. Inspect chrome://policy and resolve the existing policy before applying another scope."
+        }
         if ($state.Exists -and -not $Force) {
-            throw "An existing policy value ($($state.Value)) was found. No changes made. Inspect it first; use -Force only when you intentionally want to replace it."
+            throw "An existing $Scope policy value ($($state.Value)) was found. No changes made. Inspect it first; use -Force only if you intentionally want to replace this value."
         }
 
         Save-Backup -State $state
@@ -108,12 +122,14 @@ switch ($Action) {
         } finally {
             $baseKey.Dispose()
         }
-        $verified = Get-PolicyState
-        if (-not $verified.Exists -or [int]$verified.Value -ne 1) {
+
+        $verified = Get-PolicyStateForHive $RegistryHive
+        if (-not $verified.Exists -or [int]$verified.Value -ne 1 -or $verified.Kind -ne "DWord") {
             throw "Policy read-back verification failed. Inspect the registry and chrome://policy."
         }
-        Write-Host "Applied and verified $PolicyName = 1 ($Scope). Fully restart Chrome, then verify chrome://policy."
-        Write-Warning "Already-open Incognito windows may remain open. This policy prevents new Incognito sessions after Chrome applies it."
+        Write-Host "Registry value applied and read-back verified: $PolicyName = 1 ($Scope)."
+        Write-Host "Fully restart Chrome, then verify chrome://policy shows value 1 and status OK."
+        Write-Warning "Already-open Incognito windows may remain open."
     }
 
     "Restore" {
@@ -125,6 +141,15 @@ switch ($Action) {
         if ($backup.Scope -ne $Scope) {
             throw "Backup scope is '$($backup.Scope)', but requested scope is '$Scope'. Use the matching scope."
         }
+
+        $current = Get-PolicyStateForHive $RegistryHive
+        $isStillOurs = $current.Exists -and
+            $current.Kind -eq "DWord" -and
+            [int]$current.Value -eq [int]$backup.AppliedValue
+        if (-not $isStillOurs -and -not $Force) {
+            throw "The current policy is no longer the value FOCUS LOCK applied. Restore stopped to avoid overwriting a later administrator/user change. Inspect the policy; use -Force only if you intentionally want to restore the saved backup."
+        }
+
         if ($backup.PreviouslyExisted) {
             $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
                 $RegistryHive,
@@ -141,7 +166,7 @@ switch ($Action) {
             } finally {
                 $baseKey.Dispose()
             }
-            Write-Host "Restored previous policy value: $($backup.PreviousValue)"
+            Write-Host "Restored the saved previous policy value: $($backup.PreviousValue)."
         } else {
             $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
                 $RegistryHive,
@@ -157,6 +182,6 @@ switch ($Action) {
             }
             Write-Host "Removed the policy value created by FOCUS LOCK."
         }
-        Write-Host "Restart Chrome and verify chrome://policy."
+        Write-Host "Restart Chrome and verify the effective result at chrome://policy."
     }
 }
